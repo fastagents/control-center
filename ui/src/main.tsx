@@ -7,7 +7,7 @@ import './style.css'
 import { allowedOrigin, api, apiURL } from './api'
 import { OperatorSecrets, enrollSecretsService, enrollmentEnvelope } from './operator-secrets'
 import { bootstrapCommand } from './bootstrap'
-import { Administration } from './administration'
+import { Administration, fleetMachineView } from './administration'
 import { OrchestratorWorkspace } from './orchestrators'
 import { clearInvitation, pendingInvitation } from './orchestrator-members'
 import { MachineStatus, MachineReadinessBadge, type MachineReadinessSummary } from './machine-status'
@@ -17,6 +17,24 @@ type AuthConfig = { supabase_url: string; supabase_publishable_key: string }
 type OperatorConfig = { public_api_url: string; secrets_url: string }
 type Machine = MachineReadinessSummary & { node_id: string; hostname: string; created_at: string }
 type Enrollment = { token: string; expires_at: string }
+
+const pendingMachinePageKey = 'lpcc-pending-machine-page'
+
+function rememberMachinePage(pathname = '') {
+  try {
+    if (fleetMachineView(pathname)) sessionStorage.setItem(pendingMachinePageKey, pathname)
+    else sessionStorage.removeItem(pendingMachinePageKey)
+  } catch { /* Sign-in can fall back to the dashboard. */ }
+}
+
+function consumeMachinePage() {
+  try {
+    const pathname = sessionStorage.getItem(pendingMachinePageKey)
+    sessionStorage.removeItem(pendingMachinePageKey)
+    if (pathname && fleetMachineView(pathname)) return pathname
+  } catch { /* Sign-in can fall back to the dashboard. */ }
+  return '/'
+}
 
 function Brand({ dark = false }: { dark?: boolean }) {
   return <a className={`brand ${dark ? 'brand-light' : ''}`} href="/" aria-label="Livepeer Control Center home"><span className="brand-mark" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h5v5H3zM3 10h5v5H3zM3 17h5v5H3zM10 10h5v5h-5zM10 17h5v5h-5zM17 17h5v5h-5z" /></svg></span><span className="brand-name">Livepeer<span>Control Center</span></span></a>
@@ -39,6 +57,7 @@ function Login({ client }: { client: SupabaseClient }) {
   const [message, setMessage] = useState('')
   async function submit(event: React.FormEvent) {
     event.preventDefault(); setBusy(true); setProblem(''); setMessage('')
+    rememberMachinePage()
     try {
       const result = signup
         ? await client.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}/auth/callback` } })
@@ -50,10 +69,15 @@ function Login({ client }: { client: SupabaseClient }) {
   }
   async function google() {
     setBusy(true); setProblem('')
+    rememberMachinePage(window.location.pathname)
     try {
       const { error } = await client.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: `${window.location.origin}/auth/callback` } })
       if (error) throw error
-    } catch (error) { setProblem(error instanceof Error ? error.message : 'Could not start Google sign-in.'); setBusy(false) }
+    } catch (error) {
+      rememberMachinePage()
+      setProblem(error instanceof Error ? error.message : 'Could not start Google sign-in.')
+      setBusy(false)
+    }
   }
   return <div className="auth-layout">
     <aside className="auth-story">
@@ -181,20 +205,23 @@ function MachineConsole({ session, address, authorityFailure }: { session: Sessi
 
 function Dashboard({ client, session, invitation, dismissInvitation }: { client: SupabaseClient; session: Session; invitation: string | null; dismissInvitation: () => void }) {
   const [logoutProblem, setLogoutProblem] = useState('')
+  const machineView = fleetMachineView(window.location.pathname)
   async function logout() {
     const { error } = await client.auth.signOut()
     if (error) setLogoutProblem(error.message)
   }
-  return <div className="console">
-    <OrchestratorWorkspace session={session} invitation={invitation} clearInvitation={dismissInvitation} header={selector => <header className="topbar"><Brand /><span className="header-divider" />{selector}<div className="account"><span className="avatar">{(session.user.email || 'U')[0].toUpperCase()}</span><span className="account-email">{session.user.email}</span><button className="icon-button" aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={17} /></button></div></header>}>
-      {(address, authorityFailure) => <main className="dashboard">
-        {logoutProblem && <Notice>{logoutProblem}</Notice>}
-        {address && <MachineConsole key={`${session.user.id}:${address}`} session={session} address={address} authorityFailure={authorityFailure} />}
-        <Administration key={session.user.id} session={session} />
-        <footer className="dashboard-footer"><span>LIVEPEER / CONTROL CENTER</span><span>YOUR MACHINES. OPEN POSSIBILITIES.</span></footer>
-      </main>}
+  const header = (selector?: React.ReactNode) => <header className="topbar"><Brand />{selector && <><span className="header-divider" />{selector}</>}<div className="account"><span className="avatar">{(session.user.email || 'U')[0].toUpperCase()}</span><span className="account-email">{session.user.email}</span><button className="icon-button" aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={17} /></button></div></header>
+  const content = (overview?: React.ReactNode) => <main className="dashboard">
+    {logoutProblem && <Notice>{logoutProblem}</Notice>}
+    {overview}
+    <Administration key={session.user.id} session={session} machineView={machineView} />
+    <footer className="dashboard-footer"><span>LIVEPEER / CONTROL CENTER</span><span>YOUR MACHINES. OPEN POSSIBILITIES.</span></footer>
+  </main>
+  return <div className="console">{machineView ? <>{header()}{content()}</> :
+    <OrchestratorWorkspace session={session} invitation={invitation} clearInvitation={dismissInvitation} header={header}>
+      {(address, authorityFailure) => content(address && <MachineConsole key={`${session.user.id}:${address}`} session={session} address={address} authorityFailure={authorityFailure} />)}
     </OrchestratorWorkspace>
-  </div>
+  }</div>
 }
 
 function App() {
@@ -231,10 +258,14 @@ function App() {
         const initialized = await auth.auth.initialize()
         const { data, error } = await auth.auth.getSession()
         if (!active) return
+        const authProblem = initialized.error?.message || callbackError
+        if (callbackURL.pathname === '/auth/callback') {
+          const destination = consumeMachinePage()
+          window.history.replaceState({}, '', data.session && !error && !authProblem ? destination : '/')
+        }
         if (error) throw error
+        if (authProblem) setProblem(authProblem)
         setSession(data.session); setReady(true)
-        if (initialized.error || callbackError) setProblem(initialized.error?.message || callbackError!)
-        if (callbackURL.pathname === '/auth/callback') window.history.replaceState({}, '', '/')
       } catch (error) { if (active) { setProblem(error instanceof Error ? error.message : 'Could not load the console.'); setReady(true) } }
     }
     void load()
