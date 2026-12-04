@@ -9,92 +9,125 @@ import (
 	"errors"
 	"fmt"
 	"github.com/livepeer/control-center/api/internal/controlplane/machineapps"
+	"golang.org/x/sync/errgroup"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const tunnelCheckTimeout = time.Minute
 
 func (s *Manager) Run(ctx context.Context, interval time.Duration, after func()) {
 	if s.provider == nil {
 		return
 	}
-	run := func() {
-		if e := s.Reconcile(ctx); e != nil && ctx.Err() == nil {
+	start, ticks := time.Now(), time.Tick(interval)
+	var fast <-chan time.Time
+	if poll := s.params.TunnelStatusTTL / 6; poll > 0 && poll < interval {
+		fast = time.Tick(poll)
+	}
+	var nextPoll func() time.Time
+	if fast != nil {
+		nextPoll = func() time.Time { return start.Add(time.Since(start).Truncate(interval) + interval) }
+	}
+	run := func(full, rotationsOnly bool) {
+		if e := s.reconcile(ctx, full, rotationsOnly, nextPoll, after); e != nil && ctx.Err() == nil {
 			s.logger.Error("tunnel reconciliation failed", "reason", "reconcile_failed")
 		}
-		if after != nil {
+		if full && after != nil {
 			after()
 		}
 	}
-	run()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	run(true, false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			run()
+		case <-ticks:
+			run(true, false)
+		case <-fast:
+			run(false, false)
+		case <-s.rotationWake:
+			run(false, true)
 		}
 	}
 }
 func (s *Manager) Reconcile(ctx context.Context) error {
+	return s.reconcile(ctx, true, false, nil, nil)
+}
+
+type tunnelJob struct {
+	Machine
+	revision int64
+	rotation bool
+}
+
+func (s *Manager) tunnelJobs(ctx context.Context, full, rotationsOnly bool) ([]tunnelJob, error) {
+	rows, e := s.db.QueryContext(ctx, `SELECT e.node_id,e.install_dir,e.k3s_version,e.credential_version,e.retired_at IS NOT NULL,COALESCE(s.revision,0),s.state->>'rotate_tunnel' IS NOT DISTINCT FROM 'true'
+ FROM lpcc.enrollments e LEFT JOIN lpcc.machine_states s USING(node_id)
+ CROSS JOIN LATERAL (SELECT CASE WHEN e.retired_at IS NOT NULL AND s.state->>'cleanup_complete'='true' THEN 3
+  WHEN s.state->>'compromised'='true' THEN 0
+  WHEN e.retired_at IS NOT NULL OR s.rollout->>'lifecycle'='draining' OR s.state->>'rotate_tunnel'='true' THEN 1 ELSE 2 END AS priority) job
+ WHERE (e.retired_at IS NOT NULL OR EXISTS(SELECT FROM lpcc.machines m WHERE m.node_id=e.node_id))
+ AND (s.node_id IS NULL OR s.next_attempt_at<=now()) AND ($1 OR job.priority<3) AND (NOT $2 OR s.state->>'rotate_tunnel'='true')
+ ORDER BY job.priority,
+ CASE WHEN e.retired_at IS NULL THEN NULLIF(s.state->>'verified_at','0001-01-01T00:00:00Z') END COLLATE "C" NULLS LAST,
+ s.next_attempt_at NULLS FIRST,e.node_id`, full, rotationsOnly)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	var jobs []tunnelJob
+	for rows.Next() {
+		var job tunnelJob
+		if e = rows.Scan(&job.NodeID, &job.InstallDir, &job.K3sVersion, &job.CredentialVersion, &job.Terminal, &job.revision, &job.rotation); e != nil {
+			return nil, e
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *Manager) reconcile(ctx context.Context, full, rotationsOnly bool, nextPoll func() time.Time, after func()) error {
 	if s.provider == nil {
 		return nil
 	}
-	rows, e := s.db.QueryContext(ctx, `SELECT e.node_id,e.install_dir,e.k3s_version,e.credential_version,e.retired_at IS NOT NULL FROM lpcc.enrollments e WHERE e.retired_at IS NOT NULL OR EXISTS(SELECT FROM lpcc.machines m WHERE m.node_id=e.node_id)`)
-	if e != nil {
-		return e
+	ctx = context.WithValue(ctx, inventoryContextKey{}, ctx)
+	jobs, err := s.tunnelJobs(ctx, full, rotationsOnly)
+	if err != nil {
+		return err
 	}
-	var machines []Machine
-	for rows.Next() {
-		var m Machine
-		if e = rows.Scan(&m.NodeID, &m.InstallDir, &m.K3sVersion, &m.CredentialVersion, &m.Terminal); e != nil {
-			rows.Close()
-			return e
-		}
-		machines = append(machines, m)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return e
-	}
-	for _, m := range machines {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	check := func(m Machine) error {
+		pass, cancel := context.WithTimeout(ctx, tunnelCheckTimeout)
+		defer cancel()
 		safe := false
 		if !m.Terminal {
-			safe, e = s.SecureRuntime(ctx, m)
+			var e error
+			safe, e = s.SecureRuntime(pass, m)
 			if e != nil {
 				return e
 			}
 			if !safe {
-				state, _, err := s.Load(ctx, m.NodeID)
-				if err != nil || state.TunnelID == "" && state.Lifecycle != "draining" {
-					continue
+				state, _, e := s.Load(pass, m.NodeID)
+				if e != nil || state.TunnelID == "" && state.Lifecycle != "draining" {
+					return nil
 				}
 			}
 		}
-		pass, cancel := context.WithTimeout(ctx, 60*time.Second)
 		l, e := s.claimTunnel(pass, m)
 		if errors.Is(e, errRoutingMigrationRequired) {
-			cancel()
 			s.logger.Error("machine routing requires external migration", "node_id", m.NodeID, "reason", "routing_migration_required")
-			continue
-		}
-		if errors.Is(e, sql.ErrNoRows) {
-			cancel()
-			continue
+			return nil
 		}
 		if e != nil {
-			cancel()
 			return e
 		}
+
 		if l.Machine.Terminal {
 			e = l.cleanup(pass)
 		} else if e = l.sweepAbsentResources(pass, false); e != nil {
@@ -125,12 +158,95 @@ func (s *Manager) Reconcile(ctx context.Context) error {
 			_ = l.save(pass)
 		}
 		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		if nextPoll != nil {
+			l.retryAt = nextPoll()
+		}
 		l.finish(finish, e != nil)
-		stop()
-		cancel()
+		if after != nil && l.published != l.initial {
+			after()
+		}
+		return nil
 	}
-	return s.reconcileUnusedCertificates(ctx)
+	const limit = 10
+	var workers errgroup.Group
+	done := make(chan string, limit)
+	var retryScheduled atomic.Bool
+	active, attempted := make(map[string]bool), make(map[string]int64)
+	rotationPoll := time.Now().Add(time.Second)
+	rotationCount := 0
+	for ctx.Err() == nil {
+		if len(active) < limit {
+			select {
+			case <-s.rotationWake:
+				rotationPoll = time.Time{}
+			default:
+			}
+			if !time.Now().Before(rotationPoll) {
+				var rotations []tunnelJob
+				rotations, err = s.tunnelJobs(ctx, false, true)
+				if err != nil {
+					break
+				}
+				for _, rotation := range rotations {
+					delete(attempted, rotation.NodeID)
+				}
+				jobs = append(rotations, jobs[rotationCount:]...)
+				rotationCount = len(rotations)
+				rotationPoll = time.Now().Add(time.Second)
+			}
+			i := slices.IndexFunc(jobs, func(job tunnelJob) bool {
+				revision, seen := attempted[job.NodeID]
+				return !active[job.NodeID] && (!seen || revision < job.revision)
+			})
+			if i >= 0 {
+				job := jobs[i]
+				copy(jobs[1:i+1], jobs[:i]) // Keep the earlier jobs in order.
+				jobs = jobs[1:]
+				if i < rotationCount {
+					rotationCount--
+				}
+				active[job.NodeID], attempted[job.NodeID] = true, job.revision
+				workers.Go(func() error {
+					defer func() { done <- job.NodeID }()
+					if e := check(job.Machine); !errors.Is(e, sql.ErrNoRows) {
+						return e
+					}
+					if job.rotation && !retryScheduled.Swap(true) {
+						time.AfterFunc(time.Second, func() {
+							retryScheduled.Store(false)
+							if ctx.Err() == nil {
+								s.WakeRotations()
+							}
+						})
+					}
+					return nil
+				})
+				continue
+			}
+		}
+		if len(active) == 0 {
+			if full {
+				full, active[""] = false, true
+				workers.Go(func() error {
+					defer func() { done <- "" }()
+					return s.reconcileUnusedCertificates(ctx)
+				})
+			} else {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case node := <-done:
+			delete(active, node)
+		case <-s.rotationWake:
+			rotationPoll = time.Time{}
+		}
+	}
+	return errors.Join(err, workers.Wait(), ctx.Err())
 }
+
 func (l *tunnelLease) provision(ctx context.Context) error {
 	p := l.s.params
 	existingTunnel := l.state.TunnelID != ""

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sync/singleflight"
 	"io"
 	"net/http"
 	"net/url"
@@ -32,6 +33,9 @@ type cloudflareHTTP struct {
 	params Config
 	client *http.Client
 	base   string
+
+	pace      <-chan time.Time
+	inventory *singleflight.Group
 }
 
 func (c *cloudflareHTTP) account() string { return "/accounts/" + c.params.CloudflareAccountID }
@@ -59,6 +63,13 @@ func (c *cloudflareHTTP) call(ctx context.Context, method, path string, in, out 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.params.CloudflareAPIToken)
 	req.Header.Set("Content-Type", "application/json")
+	if c.pace != nil {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-c.pace:
+		}
+	}
 	resp, e := c.client.Do(req)
 	if e != nil {
 		return 0, &ProviderError{Ambiguous: method != "GET"}

@@ -296,7 +296,6 @@ func TestLeaseFencingOnRetirement(t *testing.T) {
 		t.Fatal("retired worker was not fenced", err)
 	}
 	lease.finish(t.Context(), false)
-	execSQL(t, s.db, `UPDATE lpcc.machine_states SET next_attempt_at=now()`)
 	retired, err := s.claimTunnel(t.Context(), lease.Machine)
 	if err != nil {
 		t.Fatal("fenced worker did not release lease for cleanup", err)
@@ -472,7 +471,7 @@ func TestUnmigratedRoutingDoesNotBlockOtherMachines(t *testing.T) {
 	bad := lease.Machine.NodeID
 	lease.Release(t.Context())
 	execSQL(t, s.db, `DELETE FROM lpcc.machines WHERE node_id=$1`, bad)
-	const unsupported = `{"resources":{"legacy":{"kind":"unsupported","id":"owned-legacy"}}}`
+	const unsupported = `{"verified_at":"invalid","resources":{"legacy":{"kind":"unsupported","id":"owned-legacy"}}}`
 	execSQL(t, s.db, `UPDATE lpcc.machine_states SET state=$2,next_attempt_at=now() WHERE node_id=$1`, bad, unsupported)
 	healthy := strings.Repeat("b", 26)
 	execSQL(t, s.db, `INSERT INTO lpcc.enrollments(node_id,orchestrator_address,enrolled_by_user_id,fingerprint,hostname,install_dir,k3s_version,credential_version,retired_at) SELECT $1,orchestrator_address,enrolled_by_user_id,fingerprint,hostname,install_dir,k3s_version,credential_version,now() FROM lpcc.enrollments WHERE node_id=$2`, healthy, bad)
