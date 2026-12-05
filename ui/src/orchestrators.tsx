@@ -22,7 +22,7 @@ export function OrchestratorWorkspace({ session, invitation, clearInvitation, he
   const [claimProblem, setClaimProblem] = useState('')
   const [retiring, setRetiring] = useState<Orchestrator | null>(null)
   const active = useRef<AbortController | null>(null)
-  const preferredSelection = useRef<string | null>(null)
+  const preferredSelection = useRef(new URLSearchParams(window.location.search).get('orchestrator_address'))
   const latestSession = useRef(session)
   latestSession.current = session
   const storageKey = `lpcc-orchestrator:${session.user.id}`
@@ -58,7 +58,13 @@ export function OrchestratorWorkspace({ session, invitation, clearInvitation, he
     return () => { active.current?.abort(); window.removeEventListener('focus',load) }
   }, [refresh,session.access_token])
   useEffect(() => {
-    try { if (selected) localStorage.setItem(storageKey,selected) } catch { /* Optional preference. */ }
+    if (!selected) return
+    try { localStorage.setItem(storageKey,selected) } catch { /* Optional preference. */ }
+    const url = new URL(window.location.href)
+    const returnAddress = url.searchParams.get('orchestrator_address')
+    if (!returnAddress || returnAddress === selected) return
+    url.searchParams.delete('orchestrator_address')
+    window.history.replaceState(window.history.state, '', url)
   }, [selected,storageKey])
   const checkAddress = async () => {
     setWorking(true); setClaimProblem('')
