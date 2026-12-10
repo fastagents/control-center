@@ -1040,7 +1040,7 @@ func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
 
 		var mu sync.Mutex
 		release := make(chan struct{})
-		var calls, canceled atomic.Int64
+		var calls, canceled, timedOut atomic.Int64
 		c.Probes.Client.Transport = regressionTransport(func(r *http.Request) (*http.Response, error) {
 			calls.Add(1)
 			mu.Lock()
@@ -1050,7 +1050,11 @@ func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
 			case <-ch:
 				return httptest.NewRecorder().Result(), nil
 			case <-r.Context().Done():
-				canceled.Add(1)
+				if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+					timedOut.Add(1)
+				} else {
+					canceled.Add(1)
+				}
 				return nil, r.Context().Err()
 			}
 		})
@@ -1064,8 +1068,8 @@ func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
 		}
 		synctest.Wait()
 		wantCalls := int64(len(c.Journal.View().Instances))
-		if calls.Load() != wantCalls || canceled.Load() != 0 {
-			t.Fatalf("Tick canceled in-flight probe: calls=%d want=%d canceled=%d", calls.Load(), wantCalls, canceled.Load())
+		if calls.Load() != wantCalls || canceled.Load() != 0 || timedOut.Load() != 0 {
+			t.Fatalf("Tick canceled in-flight probe: calls=%d want=%d canceled=%d timedOut=%d", calls.Load(), wantCalls, canceled.Load(), timedOut.Load())
 		}
 		close(release)
 		synctest.Wait()
@@ -1073,13 +1077,24 @@ func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := c.Journal.View()
+		before := map[string]contract.ProbeStatus{}
+		var maxTimeout time.Duration
 		for id, i := range s.Instances {
-			if !c.Probes.Ready(id, i.PodUID) {
-				t.Fatalf("instance %s did not become ready after Tick probe completed", id)
+			status, ready := c.Probes.Status(id, i.PodUID)
+			if !ready || status == nil || !status.Success || status.Failures != 0 {
+				t.Fatalf("instance %s did not become ready after Tick probe completed: ready=%v status=%+v", id, ready, status)
 			}
+			before[id] = *status
+			timeout, err := time.ParseDuration(i.Definition.Health.Readiness.Timeout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			maxTimeout = max(maxTimeout, timeout)
 		}
 
-		// Also verify the safety() fallback path when Cluster.Read fails.
+		// Verify the safety() fallback path: the probe outlives Tick's return,
+		// reaches its own Readiness.Timeout while parent ctx stays live, and
+		// records a fresh failed observation.
 		mu.Lock()
 		release = make(chan struct{})
 		mu.Unlock()
@@ -1089,19 +1104,22 @@ func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
 			t.Fatal("expected Cluster.Read failure from Tick")
 		}
 		synctest.Wait()
-		if calls.Load() != 2*wantCalls || canceled.Load() != 0 {
-			t.Fatalf("safety Tick canceled in-flight probe: calls=%d want=%d canceled=%d", calls.Load(), 2*wantCalls, canceled.Load())
+		if calls.Load() != 2*wantCalls || canceled.Load() != 0 || timedOut.Load() != 0 {
+			t.Fatalf("safety Tick canceled in-flight probe: calls=%d want=%d canceled=%d timedOut=%d", calls.Load(), 2*wantCalls, canceled.Load(), timedOut.Load())
 		}
-		close(release)
+		time.Sleep(maxTimeout + time.Second)
 		synctest.Wait()
+		if timedOut.Load() != wantCalls || canceled.Load() != 0 {
+			t.Fatalf("safety probe did not reach Readiness.Timeout cleanly: timedOut=%d want=%d canceled=%d", timedOut.Load(), wantCalls, canceled.Load())
+		}
 		k.readErr = nil
 		if err := c.Tick(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		for id, i := range c.Journal.View().Instances {
-			status, ready := c.Probes.Status(id, i.PodUID)
-			if !ready || status == nil || status.Failures != 0 || !status.Success {
-				t.Fatalf("safety probe did not complete cleanly: ready=%v status=%+v", ready, status)
+			status, _ := c.Probes.Status(id, i.PodUID)
+			if status == nil || !status.ObservedAt.After(before[id].ObservedAt) || status.Success || status.Failures != 1 {
+				t.Fatalf("safety probe did not record fresh timeout failure: before=%+v after=%+v", before[id], status)
 			}
 		}
 	})

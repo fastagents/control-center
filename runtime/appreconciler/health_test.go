@@ -87,6 +87,86 @@ func TestCanceledProbeDoesNotRecordFailure(t *testing.T) {
 	})
 }
 
+func TestStaleProbeAfterEndpointRecoveryDoesNotAffectReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		definition := testutil.Assignment(t).Entries[0].Revision.Definition
+		definition.Health.Readiness.Timeout = "30s"
+		instances := map[string]*Instance{"i": {ID: "i", Name: "one", Definition: definition}}
+		view := View{Pods: map[string]Pod{"one": {UID: "uid", Phase: "Running"}}, Endpoints: map[string]map[string]bool{"one": {"uid": true}}}
+		p := NewProbes()
+
+		releaseFirst := make(chan struct{})
+		releaseSecond := make(chan struct{})
+		var calls atomic.Int64
+		p.Client.Transport = regressionTransport(func(r *http.Request) (*http.Response, error) {
+			switch calls.Add(1) {
+			case 1:
+				select {
+				case <-releaseFirst:
+					return httptest.NewRecorder().Result(), nil
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			case 2:
+				select {
+				case <-releaseSecond:
+					return httptest.NewRecorder().Result(), nil
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			default:
+				return httptest.NewRecorder().Result(), nil
+			}
+		})
+
+		p.Poll(t.Context(), instances, view, time.Now())
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 initial probe, got %d", calls.Load())
+		}
+
+		// Endpoint disappears, dropping the health record while probe 1 stays in flight.
+		view.Endpoints["one"] = map[string]bool{}
+		if p.Poll(t.Context(), instances, view, time.Now())["i"] {
+			t.Fatal("instance remained ready after endpoint loss")
+		}
+
+		// Endpoint returns with the same Pod UID; replacement probe 2 stays open.
+		view.Endpoints["one"] = map[string]bool{"uid": true}
+		if p.Poll(t.Context(), instances, view, time.Now())["i"] {
+			t.Fatal("replacement record became ready before its probe completed")
+		}
+		synctest.Wait()
+		if calls.Load() != 2 {
+			t.Fatalf("expected replacement probe 2, got %d", calls.Load())
+		}
+
+		// Stale probe 1 finishes with 200 OK while probe 2 is still held open.
+		close(releaseFirst)
+		synctest.Wait()
+		if p.Poll(t.Context(), instances, view, time.Now())["i"] {
+			t.Fatal("stale probe marked replacement health record ready")
+		}
+		if status, ok := p.Status("i", "uid"); ok {
+			t.Fatalf("stale probe populated replacement status: %+v", status)
+		}
+
+		// Advancing past the probe interval must not start a third probe while probe 2 is pending.
+		time.Sleep(10 * time.Second)
+		p.Poll(t.Context(), instances, view, time.Now())
+		synctest.Wait()
+		if calls.Load() != 2 {
+			t.Fatalf("stale probe cleared replacement pending flag: calls=%d want=2", calls.Load())
+		}
+
+		close(releaseSecond)
+		synctest.Wait()
+		if !p.Poll(t.Context(), instances, view, time.Now())["i"] {
+			t.Fatal("replacement probe did not mark instance ready after completing")
+		}
+	})
+}
+
 func TestProbesHonorThresholdAndOneSuccessRecovery(t *testing.T) {
 	var code atomic.Int64
 	code.Store(200)

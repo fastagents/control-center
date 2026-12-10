@@ -26,6 +26,7 @@ type health struct {
 }
 type probeResult struct {
 	id, uid string
+	health  *health
 	success bool
 	at      time.Time
 }
@@ -93,7 +94,7 @@ func (p *Probes) Poll(ctx context.Context, instances map[string]*Instance, view 
 		case r := <-p.results:
 			h := p.values[r.id]
 			i := instances[r.id]
-			if h == nil || i == nil || h.uid != r.uid {
+			if h == nil || h != r.health || i == nil || h.uid != r.uid {
 				continue
 			}
 			h.pending = false
@@ -188,7 +189,7 @@ consumed:
 				return
 			}
 			select {
-			case p.results <- probeResult{id: id, uid: uid, success: ok, at: time.Now().UTC()}:
+			case p.results <- probeResult{id: id, uid: uid, health: h, success: ok, at: time.Now().UTC()}:
 			case <-ctx.Done():
 				// A canceled caller context must not strand the probe slot.
 				clearPending()
