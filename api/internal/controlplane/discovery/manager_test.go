@@ -121,6 +121,55 @@ func TestFleetIdentityAndPartialPublication(t *testing.T) {
 	if !f.Status().Sources[0].PublicationBlocked || fleetBody(f) != want {
 		t.Fatal("filtered runner changed a valid sibling")
 	}
+
+	const address = "0x123456789012345678901234567890123456789a"
+	const updatedAddress = "0x123456789012345678901234567890123456789b"
+	lookup := func(query string) string {
+		w := httptest.NewRecorder()
+		f.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/discovery?orchestrator="+query, nil))
+		return w.Body.String()
+	}
+	advertised := strings.Replace(discoveryTestInventory, `"runners":`, `"orchestrator":"`+address+`","runners":`, 1)
+	inventory.Store(advertised)
+	f.collector.Refresh(t.Context(), false)
+	if body := lookup(strings.ToUpper(address) + "&orchestrator=" + address); !strings.Contains(body, discoveryTestRecord) || body != fleetBody(f) {
+		t.Fatal("case-insensitive lookup did not return exactly one group", body)
+	}
+	inventory.Store(strings.Replace(advertised, address, updatedAddress, 1))
+	f.collector.Refresh(t.Context(), false)
+	if lookup(address) != "[]\n" || !strings.Contains(lookup(updatedAddress), discoveryTestRecord) {
+		t.Fatal("lookup did not reflect the updated orchestrator address")
+	}
+	b.sources[0].ServiceURL = "https://wrong.example"
+	reconcileFleet(t, f)
+	if body := lookup(updatedAddress); body != "[]\n" {
+		t.Fatal("lookup retained runners after the public URL changed", body)
+	}
+}
+
+func TestFleetMatchesEitherOrchestratorAddress(t *testing.T) {
+	const first = "0x123456789012345678901234567890123456789a"
+	const second = "0x123456789012345678901234567890123456789b"
+	one := testSource("one", "https://source-one.example")
+	two := testSource("two", "https://source-two.example")
+	two.ServiceURL = "https://other.example"
+	b := &simulatedDiscoveryBackend{sources: []Source{one, two}}
+	f, _ := testFleet(t, b)
+	advertised := strings.Replace(discoveryTestInventory, `"runners":`, `"orchestrator":"`+first+`","runners":`, 1)
+	f.transport.base = discoveryRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := advertised
+		if r.URL.String() == two.URL {
+			body = strings.NewReplacer("https://orch.example", two.ServiceURL, first, second).Replace(body)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	reconcileFleet(t, f)
+	f.collector.Refresh(t.Context(), false)
+	w := httptest.NewRecorder()
+	f.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/discovery?orchestrator="+second+"&orchestrator="+strings.ToUpper(first)+"&orchestrator="+first, nil))
+	if body := w.Body.String(); w.Code != 200 || body != fleetBody(f) || strings.Count(body, first) != 1 || strings.Count(body, second) != 1 {
+		t.Fatal("expected both orchestrators exactly once", w.Code, body)
+	}
 }
 
 func TestFleetMalformedReplacementRetainsThenEvictsAndRecovers(t *testing.T) {
