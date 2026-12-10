@@ -1017,3 +1017,92 @@ func TestAppRemovalRequiresCompleteNodeAbsence(t *testing.T) {
 		t.Fatal("complete Node-confirmed alias absence did not establish removal")
 	}
 }
+
+type readFailCluster struct {
+	*testCluster
+	readErr error
+}
+
+func (k *readFailCluster) Read(ctx context.Context) (View, error) {
+	if k.readErr != nil {
+		return View{}, k.readErr
+	}
+	return k.testCluster.Read(ctx)
+}
+
+func TestTickDoesNotCancelInFlightReadinessProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, baseCluster, _, _, _ := fixtureController(t)
+		k := &readFailCluster{testCluster: baseCluster}
+		c.Cluster = k
+		c.Now = time.Now
+		c.Probes = NewProbes()
+
+		var mu sync.Mutex
+		release := make(chan struct{})
+		var calls, canceled atomic.Int64
+		c.Probes.Client.Transport = regressionTransport(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			mu.Lock()
+			ch := release
+			mu.Unlock()
+			select {
+			case <-ch:
+				return httptest.NewRecorder().Result(), nil
+			case <-r.Context().Done():
+				canceled.Add(1)
+				return nil, r.Context().Err()
+			}
+		})
+
+		if err := c.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		k.apply(c)
+		if err := c.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		wantCalls := int64(len(c.Journal.View().Instances))
+		if calls.Load() != wantCalls || canceled.Load() != 0 {
+			t.Fatalf("Tick canceled in-flight probe: calls=%d want=%d canceled=%d", calls.Load(), wantCalls, canceled.Load())
+		}
+		close(release)
+		synctest.Wait()
+		if err := c.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s := c.Journal.View()
+		for id, i := range s.Instances {
+			if !c.Probes.Ready(id, i.PodUID) {
+				t.Fatalf("instance %s did not become ready after Tick probe completed", id)
+			}
+		}
+
+		// Also verify the safety() fallback path when Cluster.Read fails.
+		mu.Lock()
+		release = make(chan struct{})
+		mu.Unlock()
+		time.Sleep(10 * time.Second)
+		k.readErr = errors.New("apiserver_down")
+		if err := c.Tick(t.Context()); err == nil {
+			t.Fatal("expected Cluster.Read failure from Tick")
+		}
+		synctest.Wait()
+		if calls.Load() != 2*wantCalls || canceled.Load() != 0 {
+			t.Fatalf("safety Tick canceled in-flight probe: calls=%d want=%d canceled=%d", calls.Load(), 2*wantCalls, canceled.Load())
+		}
+		close(release)
+		synctest.Wait()
+		k.readErr = nil
+		if err := c.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for id, i := range c.Journal.View().Instances {
+			status, ready := c.Probes.Status(id, i.PodUID)
+			if !ready || status == nil || status.Failures != 0 || !status.Success {
+				t.Fatalf("safety probe did not complete cleanly: ready=%v status=%+v", ready, status)
+			}
+		}
+	})
+}

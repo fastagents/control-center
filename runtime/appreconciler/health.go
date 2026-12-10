@@ -174,15 +174,24 @@ consumed:
 					}
 				}
 			}
-			select {
-			case p.results <- probeResult{id: id, uid: uid, success: ok, at: time.Now().UTC()}:
-			case <-ctx.Done():
-				// A canceled reconciliation tick must not strand the probe slot.
+			clearPending := func() {
 				p.mu.Lock()
 				if p.values[id] == h {
 					h.pending = false
 				}
 				p.mu.Unlock()
+			}
+			if ctx.Err() != nil {
+				// A canceled caller context must not record a spurious probe failure
+				// or strand the probe slot.
+				clearPending()
+				return
+			}
+			select {
+			case p.results <- probeResult{id: id, uid: uid, success: ok, at: time.Now().UTC()}:
+			case <-ctx.Done():
+				// A canceled caller context must not strand the probe slot.
+				clearPending()
 			}
 		}()
 	}

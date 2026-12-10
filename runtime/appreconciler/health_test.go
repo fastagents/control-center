@@ -46,6 +46,47 @@ func TestCanceledProbeDoesNotBlockReadinessRecovery(t *testing.T) {
 	})
 }
 
+func TestCanceledProbeDoesNotRecordFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		definition := testutil.Assignment(t).Entries[0].Revision.Definition
+		definition.Health.Readiness.FailureThreshold = 1
+		instances := map[string]*Instance{"i": {ID: "i", Name: "one", Definition: definition}}
+		view := View{Pods: map[string]Pod{"one": {UID: "uid", Phase: "Running"}}, Endpoints: map[string]map[string]bool{"one": {"uid": true}}}
+		p := NewProbes()
+		var block atomic.Bool
+		started := make(chan struct{}, 1)
+		p.Client.Transport = regressionTransport(func(r *http.Request) (*http.Response, error) {
+			if !block.Load() {
+				return httptest.NewRecorder().Result(), nil
+			}
+			started <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		p.Poll(t.Context(), instances, view, time.Now())
+		synctest.Wait()
+		if !p.Poll(t.Context(), instances, view, time.Now())["i"] {
+			t.Fatal("initial readiness probe did not succeed")
+		}
+		block.Store(true)
+		for range 20 {
+			time.Sleep(10 * time.Second)
+			ctx, cancel := context.WithCancel(t.Context())
+			p.Poll(ctx, instances, view, time.Now())
+			<-started
+			cancel()
+			synctest.Wait()
+			if !p.Poll(t.Context(), instances, view, time.Now())["i"] {
+				t.Fatal("canceled probe dropped readiness")
+			}
+			status, ready := p.Status("i", "uid")
+			if !ready || status == nil || status.Failures != 0 || !status.Success {
+				t.Fatalf("canceled probe recorded failure: ready=%v status=%+v", ready, status)
+			}
+		}
+	})
+}
+
 func TestProbesHonorThresholdAndOneSuccessRecovery(t *testing.T) {
 	var code atomic.Int64
 	code.Store(200)
