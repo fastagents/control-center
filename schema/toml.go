@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -14,6 +15,9 @@ import (
 )
 
 var fieldBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+
+// AppsEnvVar carries the normalized app list to a shared backend.
+const AppsEnvVar = "LIVEPEER_RUNTIME_APPS"
 
 func schemaError(err error) error {
 	var fields *boa.ValidationError
@@ -34,6 +38,13 @@ func ParseTOML(data []byte) (DefinitionV1, error) {
 	if err == nil {
 		err = validateSemantics(d)
 	}
+	if err == nil && len(d.Apps) > 0 {
+		apps, _ := json.Marshal(d.Apps)
+		// Linux on amd64 limits each NAME=value string, including its NUL, to 128 KiB.
+		if len(AppsEnvVar+"=")+len(apps)+1 > 128<<10 {
+			err = &ValidationError{Fields: []FieldError{{Path: "apps", Code: "invalid_field", Message: "Shorten the app list so its encoded runtime environment entry fits within 128 KiB."}}}
+		}
+	}
 	return d, schemaError(err)
 }
 
@@ -42,7 +53,7 @@ func decodeTOML(data []byte, target any) error {
 	d.Resources.Limits.CPU, d.Resources.Limits.EphemeralStorage = "1000m", "100000000B"
 	e := new(ValidationError)
 	if len(data) == 0 || len(data) > MaxSourceBytes || !utf8.Valid(data) {
-		e.add("$", "Provide UTF-8 TOML of at most 64 KiB.")
+		e.add("$", "Provide UTF-8 TOML of at most 256 KiB.")
 		return e
 	}
 	var tree map[string]any

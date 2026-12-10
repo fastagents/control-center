@@ -261,6 +261,36 @@ func TestSourceSyntaxAndSizeFailures(t *testing.T) {
 	}
 }
 
+func TestSharedAppEnvironmentSizeLimit(t *testing.T) {
+	apps := make([]schema.App, 1024)
+	for i := range apps {
+		name := fmt.Sprintf("app-%04d", i)
+		apps[i] = schema.App{Name: name, Path: "/" + name, Capacity: 1, Price: schema.Price{Amount: "0", Currency: "usd", Unit: "hour"}}
+	}
+	encoded, err := json.Marshal(apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := (128 << 10) - len("LIVEPEER_RUNTIME_APPS=") - 1 - len(encoded)
+	var source strings.Builder
+	source.WriteString(fixture(t))
+	for i, app := range apps {
+		suffix := strings.Repeat("x", padding/len(apps))
+		if i < padding%len(apps) {
+			suffix += "x"
+		}
+		fmt.Fprintf(&source, "\n[[apps]]\nname = '%s'\npath = '%s%s'\n", app.Name, app.Path, suffix)
+	}
+	if d := parse(t, source.String()); len(d.Apps) != len(apps) {
+		t.Fatal("app list changed at the environment boundary")
+	}
+	_, err = schema.ParseTOML([]byte(strings.TrimSuffix(source.String(), "'\n") + "x'\n"))
+	var fields *schema.ValidationError
+	if !errors.As(err, &fields) || len(fields.Fields) != 1 || fields.Fields[0].Path != "apps" {
+		t.Fatal("expected an apps field error one byte over the environment limit", err)
+	}
+}
+
 func TestCollectionBoundsAndErrorLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -284,6 +314,13 @@ func TestCollectionBoundsAndErrorLimit(t *testing.T) {
 			d.Filesystem.Scratch = make([]schema.Scratch, n)
 			for i := range n {
 				d.Filesystem.Scratch[i] = schema.Scratch{Path: fmt.Sprintf("/scratch-%d", i), Size: "1048576B"}
+			}
+		}},
+		{"apps", 1024, func(d *schema.DefinitionV1, n int) {
+			d.Apps = make([]schema.App, n)
+			for i := range n {
+				name := fmt.Sprintf("app-%d", i)
+				d.Apps[i] = schema.App{Name: name, Path: "/" + name, Capacity: 1, Price: d.Price}
 			}
 		}},
 	} {
